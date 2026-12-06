@@ -3,14 +3,14 @@
 use WHMCS\Database\Capsule;
 function getPaymnetModelus(){
     try {
-        $gatewayParams = getGatewayVariables('payplus');
+        $gatewayParams = getGatewayVariables('payplusnew');
         if (!empty($gatewayParams['type'])) {
             return $gatewayParams;
         }
     } catch (\Throwable $th) {
     }
     try {
-        $gatewayParams = getGatewayVariables('payplusnew');
+        $gatewayParams = getGatewayVariables('payplus');
         if (!empty($gatewayParams['type'])) {
             return $gatewayParams;
         }
@@ -40,6 +40,19 @@ function add_payplus_gateway_client_charge_token($var){
                 const alreadyTried = sessionStorage.getItem('payplus-autosubmit-' + window.location.pathname);
                 const msg = <?php echo json_encode($gatewayParams['waiting-message'] ?? ''); ?>;
 
+                if (form && !form.dataset.payplusGuarded) {
+                    form.dataset.payplusGuarded = '1';
+                    form.addEventListener('submit', function(event) {
+                        if (form.dataset.payplusSubmitting === '1') {
+                            event.preventDefault();
+                            return false;
+                        }
+                        form.dataset.payplusSubmitting = '1';
+                        const buttons = form.querySelectorAll('#btnSubmit, button[type="submit"], input[type="submit"]');
+                        buttons.forEach(function(btn) { btn.disabled = true; });
+                    });
+                }
+
                 if (!form || !submitForm || !existingCard || !existingCard.checked || declined || alreadyTried) {
                     return;
                 }
@@ -48,14 +61,21 @@ function add_payplus_gateway_client_charge_token($var){
                 }
 
                 sessionStorage.setItem('payplus-autosubmit-' + window.location.pathname, '1');
-                document.body.innerHTML +=
-                    "<div class='model-payplus' style ='width:100%;height:100%;z-index:9999;position: fixed;top: 0px;left: 0px;'>"+
-                        "<div style='max-width:800px;width:100%;height:250px;" +
-                            "margin:0px auto;background:#fff;display:flex; justify-content: center; " +
-                             "align-items: center;position: relative;top:20%;font-size:20px;color:#000;font-weight: bold; ' class='model-payplus-content'>" +
-                             "<p>"+msg+"</p>" +
-                         "</div>" +
-                    "</div>";
+                const overlay = document.createElement('div');
+                overlay.className = 'model-payplus';
+                overlay.setAttribute('style', 'width:100%;height:100%;z-index:9999;position:fixed;top:0;left:0;');
+                overlay.innerHTML =
+                    "<div style='max-width:800px;width:100%;height:250px;" +
+                        "margin:0px auto;background:#fff;display:flex; justify-content: center; " +
+                         "align-items: center;position: relative;top:20%;font-size:20px;color:#000;font-weight: bold;' class='model-payplus-content'>" +
+                         "<p></p>" +
+                     "</div>";
+                overlay.querySelector('p').textContent = msg;
+                document.body.appendChild(overlay);
+                form.dataset.payplusSubmitting = '1';
+                if (submitForm) {
+                    submitForm.disabled = true;
+                }
                 form.submit();
             }
         </script>
@@ -93,6 +113,18 @@ function add_payments_payplus_gateway_client($var){
             }
             if(form){
                 form.addEventListener("submit", pauplusSubmitPayment);
+                if (!form.dataset.payplusGuarded) {
+                    form.dataset.payplusGuarded = '1';
+                    form.addEventListener('submit', function(event) {
+                        if (form.dataset.payplusSubmitting === '1') {
+                            event.preventDefault();
+                            return false;
+                        }
+                        form.dataset.payplusSubmitting = '1';
+                        const buttons = form.querySelectorAll('#btnSubmit, button[type="submit"], input[type="submit"]');
+                        buttons.forEach(function(btn) { btn.disabled = true; });
+                    });
+                }
             }
 
 
@@ -231,6 +263,31 @@ if(is_array($enabled)){
 $gatewayModuleName = 'payplus';
 $valid = true;
 $gatewayParams =getPaymnetModelus();
+if ($gatewayParams) {
+    add_hook('ClientAreaFooterOutput', 90, function () {
+        return <<<'HTML'
+<script type="text/javascript">
+window.addEventListener('load', function () {
+    var form = document.getElementById('frmPayment');
+    if (!form || form.dataset.payplusGuarded) {
+        return;
+    }
+    form.dataset.payplusGuarded = '1';
+    form.addEventListener('submit', function (event) {
+        if (form.dataset.payplusSubmitting === '1') {
+            event.preventDefault();
+            return false;
+        }
+        form.dataset.payplusSubmitting = '1';
+        form.querySelectorAll('#btnSubmit, button[type="submit"], input[type="submit"]').forEach(function (btn) {
+            btn.disabled = true;
+        });
+    });
+});
+</script>
+HTML;
+    });
+}
 if($gatewayParams && $gatewayParams['skip-checkout'] === 'on'){
 
     add_hook('ClientAreaFooterOutput', 100, 'add_payplus_gateway_client_charge_token');

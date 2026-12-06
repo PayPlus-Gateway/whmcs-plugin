@@ -102,7 +102,7 @@ class PayplusInstance
             'charge_token' => array(
                 'FriendlyName' => 'Charge Token',
                 'Type' => 'yesno',
-                'Description' => 'Kept for compatibility. Invoice payments are always charged. Token-only is used when adding a card with no invoice.',
+                'Description' => 'When enabled, charge the invoice while creating the card token. When disabled, only save the card.',
             ),
             'skip-checkout' => array(
                 'FriendlyName' => 'Enable auto submit payment',
@@ -136,13 +136,25 @@ class PayplusInstance
         return PASSPHRASE;
     }
 
+    public static function getDecryptPassphrases()
+    {
+        $keys = [];
+        if (!empty($GLOBALS['cc_encryption_hash'])) {
+            $keys[] = $GLOBALS['cc_encryption_hash'];
+        }
+        $keys[] = PASSPHRASE;
+        return array_values(array_unique($keys));
+    }
+
     public static function encodeMoreInfo($userId, $invoiceId = null)
     {
         $payload = json_encode([
             'u' => $userId !== null ? (string)$userId : '',
             'i' => $invoiceId !== null && $invoiceId !== '' ? (string)$invoiceId : '',
         ]);
-        return base64_encode(openssl_encrypt($payload, ENCRYPTION_ALGORITHM, self::getPassphrase()));
+        // Encrypt with the install-specific hash when available. PASSPHRASE remains decrypt-only for legacy returns.
+        $key = !empty($GLOBALS['cc_encryption_hash']) ? $GLOBALS['cc_encryption_hash'] : PASSPHRASE;
+        return base64_encode(openssl_encrypt($payload, ENCRYPTION_ALGORITHM, $key));
     }
 
     public static function decodeMoreInfo($moreInfo)
@@ -162,26 +174,79 @@ class PayplusInstance
             return $result;
         }
 
-        $plain = openssl_decrypt($decoded, ENCRYPTION_ALGORITHM, self::getPassphrase());
-        if ($plain === false || $plain === '') {
-            return $result;
+        foreach (self::getDecryptPassphrases() as $key) {
+            $plain = openssl_decrypt($decoded, ENCRYPTION_ALGORITHM, $key);
+            if ($plain === false || $plain === '') {
+                continue;
+            }
+
+            $json = json_decode($plain, true);
+            if (is_array($json)) {
+                if (!empty($json['u']) && ctype_digit((string)$json['u'])) {
+                    $result['userid'] = (int)$json['u'];
+                }
+                if (!empty($json['i']) && ctype_digit((string)$json['i'])) {
+                    $result['invoiceid'] = (int)$json['i'];
+                }
+                return $result;
+            }
+
+            if (ctype_digit($plain)) {
+                $result['userid'] = (int)$plain;
+                return $result;
+            }
         }
 
-        $json = json_decode($plain, true);
-        if (is_array($json)) {
-            if (!empty($json['u']) && ctype_digit((string)$json['u'])) {
-                $result['userid'] = (int)$json['u'];
-            }
-            if (!empty($json['i']) && ctype_digit((string)$json['i'])) {
-                $result['invoiceid'] = (int)$json['i'];
-            }
-            return $result;
-        }
-
-        if (ctype_digit($plain)) {
-            $result['userid'] = (int)$plain;
-        }
         return $result;
+    }
+
+    public static function formatDeclineReason($paymentPage)
+    {
+        $parts = [];
+        $errors = method_exists($paymentPage, 'GetErrors') ? $paymentPage->GetErrors() : [];
+        if (is_array($errors)) {
+            foreach ($errors as $error) {
+                if (is_scalar($error) && (string)$error !== '') {
+                    $parts[] = (string)$error;
+                }
+            }
+        }
+        $response = $paymentPage->Response ?? null;
+        $result = $response->result ?? null;
+        if (is_string($result) && $result !== '') {
+            $parts[] = $result;
+        } elseif (is_object($result) || is_array($result)) {
+            $encoded = json_encode($result);
+            if ($encoded) {
+                $parts[] = $encoded;
+            }
+        }
+        $parts = array_values(array_unique($parts));
+        return $parts ? implode('; ', $parts) : 'Payment declined';
+    }
+
+    public static function claimTransaction($transactionId)
+    {
+        if ($transactionId === null || $transactionId === '') {
+            return false;
+        }
+        if (self::transactionExists($transactionId)) {
+            return false;
+        }
+        try {
+            $key = 'payplus_tx_' . md5((string)$transactionId);
+            $transient = \WHMCS\TransientData::getInstance();
+            if ($transient->retrieve($key)) {
+                return false;
+            }
+            $transient->store($key, '1', 3600);
+            if (self::transactionExists($transactionId)) {
+                return false;
+            }
+            return true;
+        } catch (\Throwable $e) {
+            return !self::transactionExists($transactionId);
+        }
     }
 
     public static function parseGatewayInput()
@@ -287,7 +352,7 @@ class PayplusInstance
     public static function amountsMatch($ipnAmount, array $invoice)
     {
         if ($ipnAmount === null || $ipnAmount === '') {
-            return true;
+            return false;
         }
         $paid = (float)$ipnAmount;
         $candidates = [];
@@ -297,15 +362,12 @@ class PayplusInstance
         if (isset($invoice['total']) && $invoice['total'] !== '') {
             $candidates[] = (float)$invoice['total'];
         }
-        if (isset($invoice['subtotal']) && $invoice['subtotal'] !== '') {
-            $candidates[] = (float)$invoice['subtotal'];
-        }
         foreach ($candidates as $expected) {
             if (abs($paid - $expected) <= 0.05) {
                 return true;
             }
         }
-        return empty($candidates);
+        return false;
     }
 
     public static function applyVerifiedPayment($gatewayModuleName, array $gatewayParams, $transaction, $invoiceId)
@@ -339,6 +401,23 @@ class PayplusInstance
         }
 
         if (self::transactionExists($transactionId) || ($invoice['status'] ?? '') === 'Paid') {
+            logTransaction(self::$GatewayName, [
+                'invoiceid' => $invoiceId,
+                'transaction_uid' => $transactionId,
+            ], 'Duplicate');
+            return true;
+        }
+
+        if (!self::claimTransaction($transactionId)) {
+            logTransaction(self::$GatewayName, [
+                'invoiceid' => $invoiceId,
+                'transaction_uid' => $transactionId,
+            ], 'Duplicate');
+            return true;
+        }
+
+        $invoice = localAPI('GetInvoice', ['invoiceid' => $invoiceId]);
+        if (($invoice['status'] ?? '') === 'Paid' || self::transactionExists($transactionId)) {
             logTransaction(self::$GatewayName, [
                 'invoiceid' => $invoiceId,
                 'transaction_uid' => $transactionId,
@@ -866,21 +945,25 @@ class PayplusInstance
         }
 
         logTransaction(self::$GatewayName, $paymentPage->Response->result ?? $paymentPage->Response, 'declined');
-        logModuleCall('payplus', CURRENT_DEBUG_ACTION, [
-            'error' => $paymentPage->GetErrors(),
-            'payload' => $paymentPage->GetPayload()
-        ], 'Req user ID...');
         $errors = $paymentPage->GetErrors();
+        $declineReason = self::formatDeclineReason($paymentPage);
+        logModuleCall(self::$GatewayName, CURRENT_DEBUG_ACTION, [
+            'error' => $errors,
+            'payload' => $paymentPage->GetPayload(),
+            'declinereason' => $declineReason,
+        ], 'Capture declined');
         $html = '';
         if (in_array('vat-id-not-valid', $errors)) {
             $html .= '<div>' . $translations['invalid_tax_id'] . '</div>';
+        } elseif ($declineReason) {
+            $html .= '<div>' . htmlspecialchars($declineReason, ENT_QUOTES, 'UTF-8') . '</div>';
         }
 
         WHMCS\Session::set("credit-card-error", $html);
         return [
             'status' => 'declined',
-            'rawdata' => $paymentPage->GetErrors(),
-            'declinereason' => $paymentPage->GetErrors()
+            'rawdata' => $paymentPage->Response ?? $errors,
+            'declinereason' => $declineReason,
         ];
     }
 
@@ -894,7 +977,11 @@ class PayplusInstance
         $clientDetails = $params['clientdetails'];
         $paymentPage = new PaymentPage;
         $currencyCode = 'ILS';
-        $hasInvoiceCharge = !empty($params['invoiceid']) && !empty($params['amount']) && (float)$params['amount'] > 0;
+        $chargeToken = ($params['charge_token'] == 'on');
+        $hasInvoiceCharge = $chargeToken
+            && !empty($params['invoiceid'])
+            && !empty($params['amount'])
+            && (float)$params['amount'] > 0;
 
         if ($params['clientdetails']['model'] && method_exists($params['clientdetails']['model'], 'getCurrencyCodeAttribute')) {
             $currencyCode = $params['clientdetails']['model']->getCurrencyCodeAttribute();
@@ -1022,9 +1109,16 @@ class PayplusInstance
 
         switch ($params['action']) {
             case REMOTE_STORE_ACTION_CREATE:
+                $token = $params['remoteStorageToken'] ?? $params['gatewayid'] ?? '';
+                if ($token === null || $token === '') {
+                    return [
+                        'status' => 'error',
+                        'rawdata' => 'Missing remote token',
+                    ];
+                }
                 return [
                     'status' => 'success',
-                    'gatewayid' => $params['remoteStorageToken'] ?? $params['gatewayid'] ?? '',
+                    'gatewayid' => $token,
                 ];
             case REMOTE_STORE_ACTION_DELETE:
                 $removeToken = new Remove;
@@ -1058,14 +1152,17 @@ class PayplusInstance
                         'status' => 'success',
                         'gatewayid' => $tokenUID
                     ];
-                } else {
-                    logTransaction(self::$GatewayName,  $updateToken->Response, 'Declined');
                 }
-                break;
+                logTransaction(self::$GatewayName,  $updateToken->Response, 'Declined');
+                return [
+                    'status' => 'error',
+                    'rawdata' => $updateToken->Response ?? 'Token update declined',
+                ];
         }
 
         return [
-            'status' => 'failed'
+            'status' => 'error',
+            'rawdata' => 'Unsupported remote storage action',
         ];
     }
 
